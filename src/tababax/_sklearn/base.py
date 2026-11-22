@@ -32,6 +32,29 @@ from tababax._model.model import TabAbax
 from tababax._torch_devices import resolve_torch_device
 
 
+def _keep_top_variance_columns(X, k: int):
+    """Keep the ``k`` columns with the largest variance. Ties break on the column name."""
+    if k >= X.shape[1]:
+        return X
+    names = list(getattr(X, "columns", range(X.shape[1])))
+    scores: list[tuple[float, str]] = []
+    for i, name in enumerate(names):
+        series = X.iloc[:, i] if hasattr(X, "iloc") else X[:, i]
+        values = np.asarray(series)
+        if not np.issubdtype(values.dtype, np.number):
+            scores.append((0.0, str(name)))
+            continue
+        variance = float(np.nanvar(values.astype(np.float64, copy=False)))
+        if not np.isfinite(variance):
+            variance = 0.0
+        scores.append((variance, str(name)))
+    order = sorted(range(len(scores)), key=lambda i: (-scores[i][0], scores[i][1]))
+    keep = [names[i] for i in order[:k]]
+    if hasattr(X, "loc"):
+        return X.loc[:, keep]
+    return X[:, order[:k]]
+
+
 def _check_version_compatibility(metadata: dict) -> None:
     """Warn if saved versions differ from current environment."""
     checks = [
@@ -194,6 +217,166 @@ class TabAbaxEstimator(BaseEstimator):
             self.inference_config_.update_from_dict(init_config)
         else:
             self.inference_config_ = self.inference_config
+        # Issue #2: "auto" is a truthy string, so ICL was moving row representations
+        # to CPU while group probabilities stayed on CUDA. Pinned host buffers also
+        # accumulated across members. These overrides match the values the wrapper
+        # used to pass in, and they do not change the arithmetic.
+        self.inference_config_.COL_CONFIG.update(
+            {
+                "cpu_safety_factor": 0.75,
+                "reuse_input_buffer": True,
+                "use_async": False,
+                "max_pinned_memory_mb": 0,
+            }
+        )
+        self.inference_config_.ROW_CONFIG.update(
+            {
+                "reuse_input_buffer": True,
+                "use_async": False,
+                "max_pinned_memory_mb": 0,
+            }
+        )
+        device = self.device if isinstance(getattr(self, "device", None), str) else getattr(self, "device_", None)
+        if hasattr(device, "type"):
+            device = device.type
+        self.inference_config_.ICL_CONFIG.update({"offload": False, "device": device})
+
+    def _context_subsample_on(self) -> bool:
+        """``context_subsample="auto"`` (the default) samples only when one activation exceeds the machine."""
+        flag = getattr(self, "context_subsample", "auto")
+        return flag not in (False, "off", "false", 0)
+
+    def _apply_context_budget(self, X):
+        """Row-sample, then column-sample, using the same budget the wrapper used to apply before ``fit``.
+
+        The width is the width of ``X`` as ``fit`` receives it, before ``TransformToNumerical``.
+        Sampling stays off when the table fits. The returned frame is ``X`` with columns
+        dropped only when one full-width row exceeds the train budget.
+        """
+        import logging
+
+        from tababax._sklearn.hw_plan import (
+            begin_strategy,
+            member_row_index,
+            plan_context,
+            read_hardware,
+            update_actual,
+        )
+
+        n_rows = int(X.shape[0])
+        n_cols = int(X.shape[1])
+        self._context_row_index = None
+        self._hw_budget = None
+        self._hw_n_cols = n_cols
+        self._hw_n_context = n_rows
+        if not self._context_subsample_on():
+            return X
+
+        budget = read_hardware()
+        n_estimators = int(self.n_estimators or 8)
+        seed = int(self.random_state or 0)
+        plan = plan_context(n_rows, n_cols, n_estimators, budget)
+        n_before_cols = n_cols
+        if plan["col_sample"]:
+            X = _keep_top_variance_columns(X, plan["kept_cols"])
+        row_index = None
+        if plan["row_sample"]:
+            row_index = member_row_index(int(X.shape[0]), n_estimators, plan["kept_rows"], seed)
+        coverage = 1.0
+        if row_index is not None:
+            coverage = float(np.unique(row_index).size) / float(X.shape[0])
+        self._context_row_index = row_index
+        self._hw_budget = budget
+        self._hw_n_cols = int(X.shape[1])
+        self._hw_n_context = int(plan["kept_rows"] if plan["row_sample"] else X.shape[0])
+        predicted = {
+            "n_rows": n_rows,
+            "n_cols": n_before_cols,
+            "row_sample": bool(plan["row_sample"]),
+            "rows_per_member": int(self._hw_n_context),
+            "col_sample": bool(plan["col_sample"]),
+            "cols_kept": int(plan["kept_cols"]),
+            "union_coverage": round(coverage, 4),
+            "query_chunk": "at_predict",
+        }
+        begin_strategy(budget, predicted)
+        update_actual(
+            row_sample=predicted["row_sample"],
+            rows_per_member=predicted["rows_per_member"],
+            col_sample=bool(plan["col_sample"] and X.shape[1] < n_before_cols),
+            cols_kept=int(X.shape[1]),
+            union_coverage=round(coverage, 4),
+            query_chunk=None,
+            chunk_rows=None,
+            n_test=None,
+        )
+        logging.getLogger(__name__).log(
+            20,
+            "TabAbax hardware: gpu=%.1fGiB ram=%.1fGiB disk=%.1fGiB capacity=%.1fGiB "
+            "train_budget=%.1fGiB | rows %d→%d/member cols %d→%d | union coverage %.1f%%",
+            budget.gpu_bytes / 1024**3,
+            budget.ram_bytes / 1024**3,
+            budget.disk_bytes / 1024**3,
+            budget.capacity_bytes / 1024**3,
+            budget.train_budget_bytes / 1024**3,
+            X.shape[0],
+            self._hw_n_context,
+            n_before_cols,
+            X.shape[1],
+            100.0 * coverage,
+        )
+        return X
+
+    def _install_context_rows(self) -> None:
+        index = getattr(self, "_context_row_index", None)
+        if getattr(self, "ensemble_generator_", None) is not None:
+            self.ensemble_generator_._context_row_index = index
+
+    def _query_chunk_rows(self, n_test: int) -> int | None:
+        """``None`` when the whole test set fits beside the context. Otherwise the chunk length."""
+        if not self._context_subsample_on():
+            return None
+        from tababax._sklearn.hw_plan import plan_query, read_hardware, update_actual
+
+        budget = getattr(self, "_hw_budget", None)
+        if budget is None:
+            budget = read_hardware()
+        n_context = int(getattr(self, "_hw_n_context", 0) or 0)
+        n_cols = int(getattr(self, "_hw_n_cols", 0) or 0)
+        query = plan_query(n_context, n_cols, n_test, budget)
+        update_actual(
+            query_chunk=bool(query["chunk"]),
+            chunk_rows=int(query["chunk_rows"]),
+            n_test=int(n_test),
+            peak_gib=round(query["peak_bytes"] / 1024**3, 2),
+        )
+        if not query["chunk"]:
+            return None
+        return int(query["chunk_rows"])
+
+    def _predict_in_chunks(self, X, predict):
+        """Run ``predict`` on row slices when context plus the test set exceeds one buffer.
+
+        ``embed_with_test`` is false, so the slices do not change the prediction.
+        The inner call sees ``_in_query_chunk`` and runs one slice without planning again.
+        """
+        if getattr(self, "_in_query_chunk", False):
+            return None
+        n_test = int(X.shape[0])
+        chunk = self._query_chunk_rows(n_test)
+        if chunk is None or n_test <= chunk:
+            return None
+        parts = []
+        self._in_query_chunk = True
+        try:
+            for start in range(0, n_test, chunk):
+                block = X.iloc[start : start + chunk] if hasattr(X, "iloc") else X[start : start + chunk]
+                parts.append(predict(block))
+        finally:
+            self._in_query_chunk = False
+        if isinstance(parts[0], dict):
+            return {key: np.concatenate([part[key] for part in parts], axis=0) for key in parts[0]}
+        return np.concatenate(parts, axis=0)
 
     def _move_cache_to_device(self) -> None:
         """Move KV cache to the current device, auto-upcasting if needed.

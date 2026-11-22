@@ -1158,6 +1158,72 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
 
         return ensemble_configs, X_shuffle_dict, y_pattern_dict
 
+    def _transform_member_rows(self, X, mode: str, index: np.ndarray):
+        """``transform``, but each member sees its own row slice of the context.
+
+        Test rows are not sliced here. Query chunking, when it is on, already cut them.
+        """
+        check_is_fitted(self, ["ensemble_configs_"])
+        if mode not in ("both", "train", "test"):
+            raise ValueError(f"Invalid mode: {mode}")
+
+        def _member_rows(member: int) -> np.ndarray:
+            return index[member % index.shape[0]]
+
+        if mode == "train":
+            y = self.y_
+            data = OrderedDict()
+            member = 0
+            for norm_method, shuffle_configs in self.ensemble_configs_.items():
+                X_preprocessed = self.preprocessors_[norm_method].X_transformed_
+                X_ensemble = []
+                y_ensemble = []
+                for feat_shuffle, y_pattern in shuffle_configs:
+                    rows = _member_rows(member)
+                    member += 1
+                    X_ensemble.append(X_preprocessed[rows][:, feat_shuffle])
+                    y_member = y[rows]
+                    if self.classification:
+                        y_ensemble.append(np.array(y_pattern)[y_member.astype(int)])
+                    else:
+                        y_ensemble.append(y_member)
+                data[norm_method] = (np.stack(X_ensemble, axis=0), np.stack(y_ensemble, axis=0))
+            return data
+
+        if X is None:
+            raise ValueError("X is required when mode is 'test' or 'both'")
+        X = self.unique_filter_.transform(X)
+
+        if mode == "test":
+            data = OrderedDict()
+            for norm_method, shuffle_configs in self.ensemble_configs_.items():
+                X_test_preprocessed = self.preprocessors_[norm_method].transform(X)
+                X_ensemble = [X_test_preprocessed[:, feat_shuffle] for feat_shuffle, _ in shuffle_configs]
+                data[norm_method] = (np.stack(X_ensemble, axis=0),)
+            return data
+
+        y = self.y_
+        data = OrderedDict()
+        member = 0
+        for norm_method, shuffle_configs in self.ensemble_configs_.items():
+            preprocessor = self.preprocessors_[norm_method]
+            X_train_pp = preprocessor.X_transformed_
+            X_test_pp = preprocessor.transform(X)
+            X_ensemble = []
+            y_ensemble = []
+            for feat_shuffle, y_pattern in shuffle_configs:
+                rows = _member_rows(member)
+                member += 1
+                X_variant = np.concatenate([X_train_pp[rows], X_test_pp], axis=0)
+                X_ensemble.append(X_variant[:, feat_shuffle])
+                y_member = y[rows]
+                if self.classification:
+                    y_ensemble.append(np.array(y_pattern)[y_member.astype(int)])
+                else:
+                    y_ensemble.append(y_member)
+            data[norm_method] = (np.stack(X_ensemble, axis=0), np.stack(y_ensemble, axis=0))
+        return data
+
     def transform(self, X=None, mode="both"):
         """Create ensemble data variants for in-context learning.
 
@@ -1188,6 +1254,9 @@ class EnsembleGenerator(TransformerMixin, BaseEstimator):
 
         check_is_fitted(self, ["ensemble_configs_"])
         assert mode in ("both", "train", "test"), f"Invalid mode: {mode}"
+        index = getattr(self, "_context_row_index", None)
+        if index is not None:
+            return self._transform_member_rows(X, mode, np.asarray(index, dtype=np.int64))
 
         if mode == "train":
             y = self.y_

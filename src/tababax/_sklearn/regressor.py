@@ -258,6 +258,7 @@ class TabAbaxRegressor(RegressorMixin, TabAbaxEstimator):
         use_amp: bool | str = "auto",
         use_fa3: bool | str = False,
         offload_mode: str | bool = "auto",
+        context_subsample: bool | str = "auto",
         disk_offload_dir: Optional[str] = None,
         random_state: int | None = 42,
         n_jobs: Optional[int] = None,
@@ -278,6 +279,7 @@ class TabAbaxRegressor(RegressorMixin, TabAbaxEstimator):
         self.use_amp = use_amp
         self.use_fa3 = use_fa3
         self.offload_mode = offload_mode
+        self.context_subsample = context_subsample
         self.disk_offload_dir = disk_offload_dir
         self.n_jobs = n_jobs
         self.random_state = random_state
@@ -416,6 +418,8 @@ class TabAbaxRegressor(RegressorMixin, TabAbaxEstimator):
             )
             y = y.ravel()
 
+        X = self._apply_context_budget(X)
+
         # Device setup
         self._resolve_device()
 
@@ -445,6 +449,7 @@ class TabAbaxRegressor(RegressorMixin, TabAbaxEstimator):
             random_state=self.random_state,
         )
         self.ensemble_generator_.fit(X, y_scaled)
+        self._install_context_rows()
 
         self.model_kv_cache_ = None
         if self.kv_cache:
@@ -684,6 +689,10 @@ class TabAbaxRegressor(RegressorMixin, TabAbaxEstimator):
         if isinstance(X, np.ndarray) and len(X.shape) == 1:
             # Reject 1D arrays to maintain sklearn compatibility
             raise ValueError("The provided input X is one-dimensional. Reshape your data.")
+
+        chunked = self._predict_in_chunks(X, lambda block: self.predict(block, output_type=output_type, alphas=alphas))
+        if chunked is not None:
+            return chunked
 
         # Check if prediction is possible
         has_kv_cache = hasattr(self, "model_kv_cache_") and self.model_kv_cache_ is not None
